@@ -342,7 +342,6 @@ func TestMain(m *testing.M) {
 	os.Setenv("GONAS_COMMON__UPLOAD_MODE", "2")
 	os.Setenv("GONAS_DATA_PROVIDER__CREATE_DEFAULT_ADMIN", "1")
 	os.Setenv("GONAS_COMMON__ALLOW_SELF_CONNECTIONS", "1")
-	os.Setenv("GONAS_COMMON__SYMLINK_MODE", "3")
 	os.Setenv("GONAS_DATA_PROVIDER__NAMING_RULES", "0")
 	os.Setenv("GONAS_DEFAULT_ADMIN_USERNAME", "admin")
 	os.Setenv("GONAS_DEFAULT_ADMIN_PASSWORD", "password")
@@ -5897,7 +5896,8 @@ func TestUserPublicKey(t *testing.T) {
 	u.PublicKeys = []string{"ssh-dss AAAAB3NzaC1kc3MAAACBAK+BKLZs1Vd0cWYOquKfp++0ml9hkzB7UDRozT3nhRcyHcuwASsXiVTqsg96oGjBcUUy076CXlsfJEXE2P0dF6tt1wvABPMwKpOn+kIrfJ0j93X2c2KIZNlD4YuNUJjLHu1DvgQHw8NMps6l5D0M5NFCRdD3NYhI5zFVJJ4CzikrAAAAFQCRBagw7gEbs0gd8So7OLMcSVzs/wAAAIBjuo7U9q8npchQ3otgCvj0xIwsQ+Fi9bH0SBceqbCcVzFYY6JXSQ0XmwHs+0AuvRCPIGaBdfcm+w+9YOxREtdEVjcmkYlfJpTaVljjWcWFWTQddbiamZhQ/xLU9CNLK4oYLwIGLZjCcG7nRDdLtLQdBFuzP/faEi3TD2BK114QmAAAAIEAj1n34pH2WKwbSZhzmz/OG0VzqJICFWboiM44LZl2AqcRBvEEycdHlGe2IKaj5lEtLgBKJt9NSFhBIzWh7gcEzSMlkiDecdYSFlDc4snmTiXaoiIehV59nTY6gc8GLWCzuem+WdHxvJ4yOSWF9k+a+Y+/v/35shNLkfokViOlN7k="}
 	_, resp, err := httpdtest.AddUser(u, http.StatusBadRequest)
 	assert.NoError(t, err)
-	assert.Contains(t, string(resp), "unknown key algorithm: ssh-dss")
+	assert.Contains(t, string(resp), "unknown key algorithm")
+	assert.Contains(t, string(resp), "ssh-dss")
 }
 
 func TestUpdateUserEmptyPassword(t *testing.T) {
@@ -19012,6 +19012,59 @@ func TestWebClientSearchPermissions(t *testing.T) {
 	if assert.Len(t, rows, 1, rr.Body.String()) {
 		assert.Equal(t, "/open", rows[0]["path"])
 	}
+}
+
+func TestMoveDifferentResourceMergesDirs(t *testing.T) {
+	mappedPath := filepath.Join(os.TempDir(), "move_merge_folder")
+	folderName := filepath.Base(mappedPath)
+	// an encrypted folder is a different resource: the move is a copy and a delete
+	_, _, err := httpdtest.AddFolder(vfs.BaseVirtualFolder{
+		Name:       folderName,
+		MappedPath: mappedPath,
+		FsConfig: vfs.Filesystem{
+			Provider: sdk.CryptedFilesystemProvider,
+			CryptConfig: vfs.CryptFsConfig{
+				Passphrase: kms.NewPlainSecret("super secret"),
+			},
+		},
+	}, http.StatusCreated)
+	assert.NoError(t, err)
+	u := getTestUser()
+	u.VirtualFolders = append(u.VirtualFolders, vfs.VirtualFolder{
+		BaseVirtualFolder: vfs.BaseVirtualFolder{Name: folderName},
+		VirtualPath:       "/vf",
+	})
+	user, _, err := httpdtest.AddUser(u, http.StatusCreated)
+	assert.NoError(t, err)
+	// the source tree and a target tree that already holds one of its directories
+	for _, p := range []string{
+		filepath.Join(user.GetHomeDir(), "a", "f0"),
+		filepath.Join(user.GetHomeDir(), "a", "sub", "f1"),
+	} {
+		assert.NoError(t, os.MkdirAll(filepath.Dir(p), os.ModePerm))
+		assert.NoError(t, os.WriteFile(p, []byte(filepath.Base(p)), 0o600))
+	}
+	assert.NoError(t, os.MkdirAll(filepath.Join(mappedPath, "a", "sub"), os.ModePerm))
+	webAPIToken, err := getJWTAPIUserTokenFromTestServer(defaultUsername, defaultPassword)
+	assert.NoError(t, err)
+	req, err := http.NewRequest(http.MethodPost, userFileActionsPath+"/move?path=%2Fa&target=%2Fvf", nil)
+	assert.NoError(t, err)
+	setBearerForReq(req, webAPIToken)
+	rr := executeRequest(req)
+	checkResponseCode(t, http.StatusOK, rr)
+	// the existing directory is merged, nothing of the source is lost
+	assert.FileExists(t, filepath.Join(mappedPath, "a", "f0"))
+	assert.FileExists(t, filepath.Join(mappedPath, "a", "sub", "f1"))
+	assert.NoDirExists(t, filepath.Join(user.GetHomeDir(), "a"))
+
+	_, err = httpdtest.RemoveUser(user, http.StatusOK)
+	assert.NoError(t, err)
+	err = os.RemoveAll(user.GetHomeDir())
+	assert.NoError(t, err)
+	_, err = httpdtest.RemoveFolder(vfs.BaseVirtualFolder{Name: folderName}, http.StatusOK)
+	assert.NoError(t, err)
+	err = os.RemoveAll(mappedPath)
+	assert.NoError(t, err)
 }
 
 func TestRenameDifferentResource(t *testing.T) {

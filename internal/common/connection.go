@@ -111,6 +111,10 @@ func (c *BaseConnection) GetMaxSessions() int {
 	return c.User.MaxSessions
 }
 
+func (c *BaseConnection) getUserCreatedAt() int64 {
+	return c.User.CreatedAt
+}
+
 // isAccessAllowed returns true if the user's access conditions are met
 func (c *BaseConnection) isAccessAllowed() bool {
 	if err := c.User.CheckLoginConditions(); err != nil {
@@ -368,7 +372,7 @@ func (c *BaseConnection) CheckParentDirs(virtualPath string) error {
 		return err
 	}
 	if fs.HasVirtualFolders() {
-		return nil
+		return c.checkNearestExistingIsDir(virtualPath)
 	}
 	if _, err := c.DoStat(virtualPath, 0, false); !c.IsNotExistError(err) {
 		return err
@@ -386,6 +390,18 @@ func (c *BaseConnection) CheckParentDirs(virtualPath string) error {
 			return fmt.Errorf("unable to check/create missing parent dir %q for virtual path %q: %w",
 				dir, virtualPath, err)
 		}
+	}
+	return nil
+}
+
+func (c *BaseConnection) checkNearestExistingIsDir(virtualPath string) error {
+	fs, fsPath, err := c.GetFsAndResolvedPath(virtualPath)
+	if err != nil {
+		return err
+	}
+	if err := vfs.CheckNearestExistingIsDir(fs, fsPath); err != nil {
+		c.Log(logger.LevelDebug, "unable to use %q as directory: %v", virtualPath, err)
+		return c.GetFsError(fs, err)
 	}
 	return nil
 }
@@ -978,20 +994,15 @@ func (c *BaseConnection) recursiveCopyEntries(sourceRoot, virtualSourcePath, vir
 	for _, info := range entries {
 		sourcePath := path.Join(virtualSourcePath, info.Name())
 		targetPath := path.Join(virtualTargetPath, info.Name())
-		targetInfo, err := c.DoStat(targetPath, 1, false)
-		if err == nil {
-			if info.IsDir() && targetInfo.IsDir() {
-				c.Log(logger.LevelDebug, "target copy dir %q already exists", targetPath)
-				continue
-			}
-		}
+		targetInfo, err := c.DoStat(targetPath, 1, true)
 		if err != nil && !c.IsNotExistError(err) {
 			return err
 		}
 		if err := c.checkCopy(info, targetInfo, sourcePath, targetPath); err != nil {
 			return err
 		}
-		if err := c.doRecursiveCopy(sourceRoot, sourcePath, targetPath, info, targetInfo, true, recursion); err != nil {
+		createTargetDir := targetInfo == nil || !targetInfo.IsDir()
+		if err := c.doRecursiveCopy(sourceRoot, sourcePath, targetPath, info, targetInfo, createTargetDir, recursion); err != nil {
 			if c.IsNotExistError(err) {
 				c.Log(logger.LevelInfo, "skipping copy for source path %q: %v", sourcePath, err)
 				continue
@@ -1139,7 +1150,9 @@ func (c *BaseConnection) renameInternal(virtualSourcePath, virtualTargetPath str
 		return c.GetGenericError(ErrQuotaExceeded)
 	}
 	if checkParentDestination {
-		_ = c.CheckParentDirs(path.Dir(virtualTargetPath))
+		if err := c.CheckParentDirs(path.Dir(virtualTargetPath)); c.IsNotExistError(err) {
+			return err
+		}
 	}
 	needsEntryChecks := c.renameNeedsEntryChecks(virtualSourcePath, virtualTargetPath)
 	if needsEntryChecks {
@@ -1191,62 +1204,6 @@ func (c *BaseConnection) renameInternal(virtualSourcePath, virtualTargetPath str
 	_ = ExecuteActionNotification(c, operationRename, fsSourcePath, virtualSourcePath, fsTargetPath,
 		virtualTargetPath, "", 0, nil, elapsed, nil)
 
-	return nil
-}
-
-// CreateSymlink creates fsTargetPath as a symbolic link to fsSourcePath
-func (c *BaseConnection) CreateSymlink(virtualSourcePath, virtualTargetPath string) error {
-	var relativePath string
-	if !path.IsAbs(virtualSourcePath) {
-		relativePath = virtualSourcePath
-		virtualSourcePath = path.Join(path.Dir(virtualTargetPath), relativePath)
-		c.Log(logger.LevelDebug, "link relative path %q resolved as %q, target path %q",
-			relativePath, virtualSourcePath, virtualTargetPath)
-	}
-	if c.isCrossFoldersRequest(virtualSourcePath, virtualTargetPath) {
-		c.Log(logger.LevelWarn, "cross folder symlink is not supported, src: %v dst: %v", virtualSourcePath, virtualTargetPath)
-		return c.GetOpUnsupportedError()
-	}
-	// we cannot have a cross folder request here so only one fs is enough
-	fs, fsSourcePath, err := c.GetFsAndResolvedPath(virtualSourcePath)
-	if err != nil {
-		return err
-	}
-	if !Config.IsSymlinkCreationAllowed(fs) {
-		c.Log(logger.LevelDebug, "symlink creation is disabled by configuration")
-		return c.GetOpUnsupportedError()
-	}
-	fsTargetPath, err := fs.ResolvePath(virtualTargetPath)
-	if err != nil {
-		return c.GetFsError(fs, err)
-	}
-	if fs.GetRelativePath(fsTargetPath) == "/" {
-		c.Log(logger.LevelError, "symlinking to root dir is not allowed")
-		return c.GetPermissionDeniedError()
-	}
-	if !c.User.HasPerm(dataprovider.PermCreateSymlinks, path.Dir(virtualTargetPath)) ||
-		!c.User.HasPerm(dataprovider.PermCreateSymlinks, path.Dir(virtualSourcePath)) {
-		return c.GetPermissionDeniedError()
-	}
-	if ok, policy := c.User.IsFileAllowed(virtualSourcePath); !ok {
-		c.Log(logger.LevelError, "symlink source path %q is not allowed", virtualSourcePath)
-		return c.GetErrorForDeniedFile(policy)
-	}
-	if ok, _ := c.User.IsFileAllowed(virtualTargetPath); !ok {
-		c.Log(logger.LevelError, "symlink target path %q is not allowed", virtualTargetPath)
-		return c.GetPermissionDeniedError()
-	}
-	if relativePath != "" {
-		fsSourcePath = relativePath
-	}
-	startTime := time.Now()
-	if err := fs.Symlink(fsSourcePath, fsTargetPath); err != nil {
-		c.Log(logger.LevelError, "failed to create symlink %q -> %q: %+v", fsSourcePath, fsTargetPath, err)
-		return c.GetFsError(fs, err)
-	}
-	elapsed := time.Since(startTime).Nanoseconds() / 1000000
-	logger.CommandLog(symlinkLogSender, fsSourcePath, fsTargetPath, virtualSourcePath, virtualTargetPath,
-		c.User.Username, "", c.ID, c.protocol, -1, -1, "", "", "", -1, c.localAddr, c.remoteAddr, elapsed)
 	return nil
 }
 
@@ -1897,18 +1854,6 @@ func (c *BaseConnection) IsSameResource(virtualSourcePath, virtualTargetPath str
 		return sourceFolder.FsConfig.IsSameResource(c.User.FsConfig)
 	}
 	return dstFolder.FsConfig.IsSameResource(c.User.FsConfig)
-}
-
-func (c *BaseConnection) isCrossFoldersRequest(virtualSourcePath, virtualTargetPath string) bool {
-	sourceFolder, errSrc := c.User.GetVirtualFolderForPath(virtualSourcePath)
-	dstFolder, errDst := c.User.GetVirtualFolderForPath(virtualTargetPath)
-	if errSrc != nil && errDst != nil {
-		return false
-	}
-	if errSrc == nil && errDst == nil {
-		return sourceFolder.Name != dstFolder.Name
-	}
-	return true
 }
 
 func (c *BaseConnection) updateQuotaMoveBetweenVFolders(sourceFolder, dstFolder *vfs.VirtualFolder, initialSize,
